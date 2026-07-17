@@ -1,4 +1,4 @@
-# TrakGrab 3
+# TrakGrab v3
 
 TrakGrab is a native Windows bulk downloader for Traktrain. It searches producers by partial name, scans their complete catalogue, excludes unrelated rows, and saves tracks into organized artist folders.
 
