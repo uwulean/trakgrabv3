@@ -1,0 +1,57 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "TrakGrab",
+  "version": "3.0.0",
+  "identifier": "app.trakgrab.desktop",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://127.0.0.1:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "TrakGrab",
+        "label": "main",
+        "width": 1280,
+        "height": 820,
+        "minWidth": 980,
+        "minHeight": 650,
+        "center": true,
+        "decorations": false,
+        "transparent": false,
+        "shadow": true,
+        "resizable": true,
+        "visible": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost https://traktrain.com https://*.traktrain.com https://*.cloudfront.net https://ik.imagekit.io; img-src 'self' asset: http://asset.localhost data: blob: https://*.cloudfront.net https://ik.imagekit.io https://traktrain.com; media-src 'self' data: blob: https://*.cloudfront.net; style-src 'self' 'unsafe-inline'; font-src 'self' data:"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "category": "Music",
+    "shortDescription": "Modern Traktrain catalogue downloader",
+    "longDescription": "Search producers, browse complete catalogues, and organize downloaded tracks in one focused desktop app.",
+    "copyright": "Copyright © 2026 TrakGrab",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "windows": {
+      "webviewInstallMode": {
+        "type": "offlineInstaller"
+      },
+      "nsis": {
+        "displayLanguageSelector": false,
+        "installerIcon": "icons/icon.ico"
+      }
+    }
+  }
+}

@@ -1,0 +1,39 @@
+[package]
+name = "trakgrab"
+version = "3.0.0"
+description = "A modern desktop downloader for complete Traktrain producer catalogues"
+authors = ["TrakGrab"]
+edition = "2021"
+
+[lib]
+name = "trakgrab_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "cookies", "stream", "gzip", "brotli", "rustls-tls"] }
+scraper = "0.23"
+url = "2"
+thiserror = "2"
+futures-util = "0.3"
+dirs = "6"
+tokio = { version = "1", features = ["fs", "rt-multi-thread", "macros"] }
+id3 = "1.16"
+base64 = "0.22"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+panic = "abort"
+strip = true
