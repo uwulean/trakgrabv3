@@ -1,0 +1,23 @@
+name: Attach Windows package
+on:
+  push:
+    branches: ["release-assets/v*"]
+permissions:
+  contents: write
+jobs:
+  attach:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify and attach the portable build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          tag="${GITHUB_REF_NAME#release-assets/}"
+          package="TrakGrab-${tag#v}-Windows-x64.zip"
+          sha256sum -c SHA256SUMS
+          unzip -t "$package"
+          gh release upload "$tag" "$package"
