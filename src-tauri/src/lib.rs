@@ -1,3 +1,5 @@
+mod output;
+
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
@@ -13,7 +15,6 @@ use reqwest::{
     header::{CONTENT_TYPE, REFERER, USER_AGENT},
     Client,
 };
-use scraper::{Html, Selector};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tauri::{AppHandle, Emitter};
@@ -22,7 +23,7 @@ use url::Url;
 const BASE_URL: &str = "https://traktrain.com";
 const AUDIO_BASE_URL: &str = "https://d2lvs3zi8kbddv.cloudfront.net/";
 const USER_AGENT_VALUE: &str =
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 TrakGrab/3.0";
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 TrakGrab/3.1";
 
 #[derive(Debug, thiserror::Error)]
 enum AppError {
@@ -65,6 +66,8 @@ pub struct Track {
     preview_url: String,
     track_url: String,
     price: String,
+    #[serde(default)]
+    created_at: Option<String>,
     verified_profile: bool,
 }
 
@@ -109,12 +112,6 @@ struct ProgressPayload {
     percent: f64,
 }
 
-#[derive(Debug, Deserialize)]
-struct SiteSearchItem {
-    text: String,
-    link: String,
-}
-
 fn new_client() -> AppResult<Client> {
     Ok(Client::builder()
         .cookie_store(true)
@@ -122,10 +119,6 @@ fn new_client() -> AppResult<Client> {
         .user_agent(USER_AGENT_VALUE)
         .timeout(std::time::Duration::from_secs(35))
         .build()?)
-}
-
-fn selector(input: &str) -> AppResult<Selector> {
-    Selector::parse(input).map_err(|_| AppError::Site(format!("invalid parser selector: {input}")))
 }
 
 fn normalize_token(input: &str) -> String {
@@ -183,19 +176,20 @@ fn similarity_score(query: &str, name: &str, slug: &str) -> u16 {
     ((200.0 * lcs / (q.len() + candidate.len()).max(1) as f64).round() as u16).min(80)
 }
 
+fn site_link(link: &str) -> Option<Url> {
+    let base = Url::parse(BASE_URL).ok()?;
+    let url = base.join(link).ok()?;
+    (matches!(url.host_str(), Some("traktrain.com" | "www.traktrain.com"))
+        && url.scheme() == "https"
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.fragment().is_none())
+    .then_some(url)
+}
+
 fn clean_profile_link(link: &str) -> Option<(String, String)> {
-    if link.contains('#') {
-        return None;
-    }
-    let url = Url::parse(&format!(
-        "{BASE_URL}{}",
-        if link.starts_with('/') {
-            link
-        } else {
-            return None;
-        }
-    ))
-    .ok()?;
+    let url = site_link(link)?;
     let mut segments = url.path_segments()?.filter(|part| !part.is_empty());
     let slug = segments.next()?.to_string();
     if segments.next().is_some() {
@@ -223,71 +217,52 @@ fn clean_profile_link(link: &str) -> Option<(String, String)> {
     Some((slug.clone(), format!("{BASE_URL}/{slug}")))
 }
 
-async fn search_artists_impl(query: &str) -> AppResult<Vec<ArtistSuggestion>> {
-    let query = query.trim();
-    if query.len() < 2 {
-        return Ok(Vec::new());
-    }
-    if query.contains("traktrain.com/") {
-        let candidate_url = if query.starts_with("http") {
-            query.to_string()
-        } else {
-            format!("https://{query}")
-        };
-        if let Ok(url) = Url::parse(&candidate_url) {
-            if let Some(slug) = url
-                .path_segments()
-                .and_then(|mut value| value.next())
-                .filter(|value| !value.is_empty() && *value != "t")
-            {
-                return Ok(vec![ArtistSuggestion {
-                    name: slug.to_string(),
-                    slug: slug.to_string(),
-                    url: format!("{BASE_URL}/{slug}"),
-                    score: 100,
-                }]);
-            }
+// The public web client uses the v3 JSON API for autocomplete and catalogue pages.
+async fn site_data(request: reqwest::RequestBuilder) -> AppResult<Value> {
+    let response = request.send().await?;
+    match response.status() {
+        reqwest::StatusCode::NOT_FOUND => return Err(AppError::NotFound),
+        reqwest::StatusCode::FORBIDDEN => {
+            return Err(AppError::Site("Traktrain denied access (403)".into()))
         }
+        reqwest::StatusCode::TOO_MANY_REQUESTS => {
+            return Err(AppError::Site(
+                "too many requests. Please wait and retry.".into(),
+            ))
+        }
+        _ => {}
     }
+    let payload: Value = response.error_for_status()?.json().await?;
+    if payload["success"] != true || !payload["data"].is_object() {
+        return Err(AppError::Site("the public API did not return data".into()));
+    }
+    Ok(payload)
+}
 
-    let client = new_client()?;
-    let home = client
-        .get(BASE_URL)
-        .send()
-        .await?
-        .error_for_status()?
-        .text()
-        .await?;
-    let csrf = {
-        let document = Html::parse_document(&home);
-        document
-            .select(&selector("input[name=\"csrfToken\"]")?)
-            .next()
-            .and_then(|node| node.value().attr("value"))
-            .map(str::to_string)
-            .ok_or_else(|| AppError::Site("search token was not present".into()))?
-    };
-    let response = client
-        .post(format!("{BASE_URL}/search"))
-        .header("X-Requested-With", "XMLHttpRequest")
-        .header("Csrf-Token", csrf)
-        .header(REFERER, format!("{BASE_URL}/"))
-        .form(&[("query", query)])
-        .send()
-        .await?
-        .error_for_status()?;
-    let items: Vec<SiteSearchItem> = response.json().await?;
+fn text_field<'a>(object: &'a Value, key: &str) -> Option<&'a str> {
+    object
+        .get(key)?
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn suggestions(query: &str, payload: &Value) -> AppResult<Vec<ArtistSuggestion>> {
+    let items = payload["data"]["producers"]
+        .as_array()
+        .ok_or_else(|| AppError::Site("missing producer search results".into()))?;
     let mut seen = HashSet::new();
     let mut results = items
-        .into_iter()
+        .iter()
         .filter_map(|item| {
-            let (slug, url) = clean_profile_link(&item.link)?;
+            let (slug, url) = clean_profile_link(text_field(item, "shortUrl")?)?;
             if !seen.insert(slug.to_lowercase()) {
                 return None;
             }
+            let name = text_field(item, "artistName").unwrap_or(&slug).to_owned();
             Some(ArtistSuggestion {
-                score: similarity_score(query, &item.text, &slug),
-                name: item.text,
+                score: similarity_score(query, &name, &slug),
+                name,
                 slug,
                 url,
             })
@@ -302,297 +277,173 @@ async fn search_artists_impl(query: &str) -> AppResult<Vec<ArtistSuggestion>> {
     Ok(results)
 }
 
-fn data_info_from_html(html: &str) -> Vec<Value> {
-    let document = Html::parse_fragment(html);
-    let mut values = Vec::new();
-    if let Ok(play_selector) = Selector::parse("[data-player-info]") {
-        values.extend(
-            document
-                .select(&play_selector)
-                .filter_map(|node| node.value().attr("data-player-info"))
-                .filter_map(|raw| serde_json::from_str::<Value>(raw).ok()),
-        );
+async fn search_artists_impl(query: &str) -> AppResult<Vec<ArtistSuggestion>> {
+    let query = query.trim();
+    if query.chars().count() < 2 {
+        return Ok(Vec::new());
     }
-
-    // Profile fragments use data-player-info attributes, while individual
-    // track pages currently initialize the same payload through FixedPlayer.
-    let mut offset = 0;
-    while let Some(relative) = html[offset..].find("FixedPlayer(") {
-        let marker_end = offset + relative + "FixedPlayer(".len();
-        let Some(open_relative) = html[marker_end..].find('{') else {
-            break;
-        };
-        let start = marker_end + open_relative;
-        if let Some(end) = matching_json_object_end(html, start) {
-            if let Ok(value) = serde_json::from_str::<Value>(&html[start..=end]) {
-                values.push(value);
-            }
-            offset = end + 1;
-        } else {
-            offset = marker_end;
-        }
-    }
-    values
+    let payload = site_data(
+        new_client()?
+            .get(format!("{BASE_URL}/api/v3/search/producers"))
+            .query(&[("q", query), ("page", "1"), ("perPage", "12")]),
+    )
+    .await?;
+    suggestions(query, &payload)
 }
 
-fn matching_json_object_end(source: &str, start: usize) -> Option<usize> {
-    let mut depth = 0usize;
-    let mut in_string = false;
-    let mut escaped = false;
-    for (relative, character) in source[start..].char_indices() {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if character == '\\' {
-                escaped = true;
-            } else if character == '"' {
-                in_string = false;
-            }
-            continue;
-        }
-        match character {
-            '"' => in_string = true,
-            '{' => depth += 1,
-            '}' => {
-                depth = depth.checked_sub(1)?;
-                if depth == 0 {
-                    return Some(start + relative);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
+fn image_url(path: Option<&str>) -> String {
+    path.map(|path| {
+        format!(
+            "https://img.traktrain.com/p/md/{}",
+            path.trim_start_matches('/')
+        )
+    })
+    .unwrap_or_default()
 }
 
-fn value_string(value: &Value, key: &str) -> String {
-    value
-        .get(key)
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .trim()
-        .to_string()
-}
-
-fn value_u64(value: &Value, key: &str) -> u64 {
-    value.get(key).and_then(Value::as_u64).unwrap_or_default()
-}
-
-fn track_from_value(
-    value: &Value,
-    expected_slug: &str,
-    canonical_user: Option<u64>,
-) -> Option<Track> {
-    if value
-        .get("isFeatured")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
+fn track_from_value(row: &Value, expected_slug: &str, owner: Option<u64>) -> Option<Track> {
+    let producer = &row["producer"];
+    let track = &row["track"];
+    let user_id = producer["userId"].as_u64()?;
+    let artist_slug = text_field(producer, "shortUrl")?;
+    let id = track["id"].as_u64()?;
+    if id == 0
+        || user_id == 0
+        || track["userId"].as_u64() != Some(user_id)
+        || owner.is_some_and(|expected| expected != user_id)
+        || !artist_slug.eq_ignore_ascii_case(expected_slug)
+        || row["isFeatured"] == true
+        || track["drumKit"] == true
+        || track["privateTrack"] == true
+        || track["unlisted"] == true
+        || track["trackStatus"] != "published"
     {
         return None;
     }
-    if value.get("isKit").and_then(Value::as_bool).unwrap_or(false) {
-        return None;
-    }
-    let producer_link = value_string(value, "producerLink");
-    let artist_slug = producer_link
-        .trim_matches('/')
-        .split('?')
-        .next()
+    let src = text_field(track, "link")?;
+    let tags = text_field(track, "tags")
         .unwrap_or_default()
-        .to_string();
-    if !artist_slug.eq_ignore_ascii_case(expected_slug) {
-        return None;
-    }
-    let user_id = value_u64(value, "user_id");
-    if canonical_user.is_some_and(|expected| expected != user_id) {
-        return None;
-    }
-    let id = value_u64(value, "id");
-    let src = value_string(value, "src");
-    if id == 0 || src.is_empty() {
-        return None;
-    }
-    let tags = value
-        .get("tags")
-        .and_then(Value::as_array)
-        .map(|values| {
-            values
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
+        .split([',', '/', '\\'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
     Some(Track {
         id,
-        title: value_string(value, "name"),
-        artist: value_string(value, "brand"),
-        artist_slug,
+        title: text_field(track, "name")?.into(),
+        artist: text_field(producer, "artistName")
+            .unwrap_or(artist_slug)
+            .into(),
+        artist_slug: artist_slug.into(),
         user_id,
-        bpm: value
-            .get("bpm")
-            .and_then(Value::as_u64)
-            .filter(|bpm| *bpm > 0)
-            .and_then(|bpm| u16::try_from(bpm).ok()),
+        bpm: track["info"]["bpm"]
+            .as_u64()
+            .and_then(|n| u16::try_from(n).ok())
+            .filter(|n| *n > 0),
         tags,
-        image_url: value_string(value, "imageOriginal"),
-        preview_url: format!("{AUDIO_BASE_URL}{src}"),
+        image_url: image_url(text_field(track, "image")),
+        preview_url: format!("{AUDIO_BASE_URL}{}", src.trim_start_matches('/')),
         track_url: format!("{BASE_URL}/t/{id}"),
-        price: value_string(value, "lowestPrice"),
+        created_at: text_field(&track["info"], "created").map(str::to_owned),
+        price: row["minPrice"]
+            .as_number()
+            .map(ToString::to_string)
+            .unwrap_or_default(),
         verified_profile: true,
     })
 }
 
-async fn profile_url_from_input(client: &Client, input: &str) -> AppResult<Url> {
-    let trimmed = input.trim();
-    let parsed = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        Url::parse(trimmed).map_err(|_| AppError::InvalidInput)?
-    } else if trimmed.contains("traktrain.com/") {
-        Url::parse(&format!("https://{trimmed}")).map_err(|_| AppError::InvalidInput)?
+async fn profile_slug(client: &Client, input: &str) -> AppResult<String> {
+    let input = input.trim().trim_start_matches('@');
+    let link = if input.starts_with("traktrain.com/") || input.starts_with("www.traktrain.com/") {
+        format!("https://{input}")
     } else {
-        Url::parse(&format!("{BASE_URL}/{}", trimmed.trim_matches('/')))
-            .map_err(|_| AppError::InvalidInput)?
+        input.replacen("http://", "https://", 1)
     };
-    let host = parsed.host_str().unwrap_or_default();
-    if host != "traktrain.com" && host != "www.traktrain.com" {
-        return Err(AppError::InvalidInput);
-    }
-    let segments = parsed
-        .path_segments()
-        .map(|parts| parts.filter(|part| !part.is_empty()).collect::<Vec<_>>())
-        .unwrap_or_default();
-    if segments.first().is_some_and(|segment| *segment == "t") {
-        let page = client
-            .get(parsed.clone())
-            .send()
-            .await?
-            .error_for_status()?
-            .text()
-            .await?;
-        let info = data_info_from_html(&page)
-            .into_iter()
+    let url =
+        site_link(link.split('#').next().unwrap_or_default()).ok_or(AppError::InvalidInput)?;
+    if let Some(path) = url.path().strip_prefix("/t/") {
+        let id = path
+            .split('/')
             .next()
-            .ok_or(AppError::NotFound)?;
-        let producer_link = value_string(&info, "producerLink");
-        return Url::parse(&format!("{BASE_URL}{producer_link}"))
-            .map_err(|_| AppError::InvalidInput);
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|n| *n > 0)
+            .ok_or(AppError::InvalidInput)?;
+        let payload = site_data(client.get(format!("{BASE_URL}/api/v3/track/{id}"))).await?;
+        let producer =
+            text_field(&payload["data"]["producer"], "shortUrl").ok_or(AppError::NotFound)?;
+        return clean_profile_link(producer)
+            .map(|p| p.0)
+            .ok_or(AppError::InvalidInput);
     }
-    let slug = segments.first().ok_or(AppError::InvalidInput)?;
-    Url::parse(&format!("{BASE_URL}/{slug}")).map_err(|_| AppError::InvalidInput)
+    clean_profile_link(url.as_str())
+        .map(|p| p.0)
+        .ok_or(AppError::InvalidInput)
+}
+
+fn append_catalogue_page(
+    profile: &mut ProfileResponse,
+    seen: &mut HashSet<u64>,
+    payload: &Value,
+) -> AppResult<bool> {
+    let rows = payload["data"]["tracks"]
+        .as_array()
+        .ok_or_else(|| AppError::Site("missing catalogue tracks".into()))?;
+    let has_more = payload["meta"]["hasMore"]
+        .as_bool()
+        .ok_or_else(|| AppError::Site("missing catalogue pagination".into()))?;
+    for row in rows {
+        let owner = profile.tracks.first().map(|t| t.user_id);
+        let Some(track) = track_from_value(row, &profile.slug, owner) else {
+            profile.ads_rejected += 1;
+            continue;
+        };
+        if !seen.insert(track.id) {
+            continue;
+        }
+        if owner.is_none() {
+            profile.name = track.artist.clone();
+            profile.avatar_url = image_url(text_field(&row["producer"], "avatar"));
+        }
+        profile.tracks.push(track);
+    }
+    profile.pages_scanned += 1;
+    Ok(has_more)
 }
 
 async fn fetch_profile_impl(input: &str) -> AppResult<ProfileResponse> {
     let client = new_client()?;
-    let profile_url = profile_url_from_input(&client, input).await?;
-    let response = client.get(profile_url.clone()).send().await?;
-    if response.status() == reqwest::StatusCode::NOT_FOUND {
-        return Err(AppError::NotFound);
-    }
-    let page = response.error_for_status()?.text().await?;
-    let slug = profile_url
-        .path_segments()
-        .and_then(|mut parts| parts.next())
-        .unwrap_or_default()
-        .to_string();
-    let (name, avatar_url, endpoint) = {
-        let document = Html::parse_document(&page);
-        if document.select(&selector(".title-404")?).next().is_some() {
-            return Err(AppError::NotFound);
-        }
-        let name = document
-            .select(&selector(".profile-heading--name")?)
-            .next()
-            .map(|node| node.text().collect::<String>().trim().to_string())
-            .or_else(|| {
-                document
-                    .select(&Selector::parse("meta[property=\"og:title\"]").ok()?)
-                    .next()
-                    .and_then(|node| node.value().attr("content"))
-                    .map(str::to_string)
-            })
-            .filter(|value| !value.is_empty())
-            .ok_or(AppError::NotFound)?;
-        let avatar_url = document
-            .select(&selector("._js-profile-image")?)
-            .next()
-            .and_then(|node| node.value().attr("src"))
-            .or_else(|| {
-                document
-                    .select(&Selector::parse("meta[property=\"og:image\"]").ok()?)
-                    .next()
-                    .and_then(|node| node.value().attr("content"))
-            })
-            .unwrap_or_default()
-            .to_string();
-        let endpoint = document
-            .select(&selector("form.js-filter-form[data-endpoint]")?)
-            .next()
-            .and_then(|node| node.value().attr("data-endpoint"))
-            .map(str::to_string)
-            .ok_or_else(|| AppError::Site("this profile has no track endpoint".into()))?;
-        (name, avatar_url, endpoint)
-    };
-
-    let mut tracks = Vec::new();
-    let mut seen_ids = HashSet::new();
-    let mut canonical_user = None;
-    let mut ads_rejected = 0usize;
-    let mut pages_scanned = 0usize;
-    for page_number in 1..=100usize {
-        let page_value = page_number.to_string();
-        let payload: Value = client
-            .get(format!("{BASE_URL}{endpoint}"))
-            .header("X-Requested-With", "XMLHttpRequest")
-            .header(REFERER, profile_url.as_str())
-            .query(&[
-                ("search", ""),
-                ("sort", "latest"),
-                ("page", page_value.as_str()),
-            ])
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
-        pages_scanned += 1;
-        let content = payload
-            .get("content")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let raw_items = data_info_from_html(content);
-        if raw_items.is_empty() {
-            break;
-        }
-        let mut new_ids = 0usize;
-        for value in raw_items {
-            let raw_id = value_u64(&value, "id");
-            if raw_id == 0 || !seen_ids.insert(raw_id) {
-                continue;
-            }
-            new_ids += 1;
-            if let Some(track) = track_from_value(&value, &slug, canonical_user) {
-                if canonical_user.is_none() {
-                    canonical_user = Some(track.user_id);
-                }
-                tracks.push(track);
-            } else {
-                ads_rejected += 1;
-            }
-        }
-        if new_ids == 0 {
-            break;
-        }
-    }
-
-    Ok(ProfileResponse {
-        name,
+    let slug = profile_slug(&client, input).await?;
+    let mut profile = ProfileResponse {
+        name: slug.clone(),
+        url: format!("{BASE_URL}/{slug}"),
         slug,
-        url: profile_url.to_string(),
-        avatar_url,
-        tracks,
-        ads_rejected,
-        pages_scanned,
-    })
+        avatar_url: String::new(),
+        tracks: Vec::new(),
+        ads_rejected: 0,
+        pages_scanned: 0,
+    };
+    let endpoint = format!("{BASE_URL}/api/v3/producer/{}/beats", profile.slug);
+    let mut seen = HashSet::new();
+    for page in 1..=100 {
+        let payload = site_data(
+            client
+                .get(&endpoint)
+                .query(&[("page", page), ("perPage", 20)]),
+        )
+        .await?;
+        if !append_catalogue_page(&mut profile, &mut seen, &payload)? {
+            if profile.tracks.is_empty() && profile.ads_rejected > 0 {
+                return Err(AppError::Site(
+                    "no tracks could be verified for this producer".into(),
+                ));
+            }
+            return Ok(profile);
+        }
+    }
+    Err(AppError::Site(
+        "catalogue exceeds the 100-page scan limit".into(),
+    ))
 }
 
 fn sanitize_component(input: &str) -> String {
@@ -659,36 +510,11 @@ fn target_path(request: &DownloadRequest) -> AppResult<PathBuf> {
     Ok(directory)
 }
 
-fn resolve_duplicate(mut path: PathBuf, policy: &str) -> AppResult<Option<PathBuf>> {
-    if !path.exists() {
-        return Ok(Some(path));
-    }
-    match policy {
-        "overwrite" => Ok(Some(path)),
-        "rename" => {
-            let parent = path.parent().unwrap_or(Path::new(".")).to_path_buf();
-            let stem = path
-                .file_stem()
-                .and_then(|value| value.to_str())
-                .unwrap_or("track")
-                .to_string();
-            let extension = path
-                .extension()
-                .and_then(|value| value.to_str())
-                .unwrap_or("mp3");
-            for index in 2..=9999 {
-                let candidate = parent.join(format!("{stem} ({index}).{extension}"));
-                if !candidate.exists() {
-                    path = candidate;
-                    return Ok(Some(path));
-                }
-            }
-            Err(AppError::Io(std::io::Error::new(
-                std::io::ErrorKind::AlreadyExists,
-                "too many duplicate files",
-            )))
-        }
-        _ => Ok(None),
+fn skipped_duplicate() -> DownloadOutcome {
+    DownloadOutcome {
+        status: "skipped".into(),
+        path: None,
+        message: "A file with this name already exists.".into(),
     }
 }
 
@@ -747,15 +573,11 @@ async fn download_track_impl(
     }
 
     let initial_path = target_path(&request)?;
-    tokio::fs::create_dir_all(initial_path.parent().unwrap_or(Path::new("."))).await?;
-    let Some(path) = resolve_duplicate(initial_path, &request.duplicate_policy)? else {
-        return Ok(DownloadOutcome {
-            status: "skipped".into(),
-            path: None,
-            message: "A file with this name already exists.".into(),
-        });
-    };
-    let partial_path = path.with_extension("mp3.part");
+    let directory = initial_path.parent().unwrap_or(Path::new("."));
+    tokio::fs::create_dir_all(directory).await?;
+    if request.duplicate_policy == "skip" && initial_path.try_exists()? {
+        return Ok(skipped_duplicate());
+    }
     let response = client
         .get(download_url)
         .header(REFERER, &request.track.track_url)
@@ -779,18 +601,12 @@ async fn download_track_impl(
     }
     let total = response.content_length();
     let mut received = 0u64;
-    let mut file = tokio::fs::File::create(&partial_path).await?;
+    let (handle, staged) = output::stage(directory)?.into_parts();
+    let mut file = tokio::fs::File::from_std(handle);
     let mut stream = response.bytes_stream();
     use tokio::io::AsyncWriteExt;
     while let Some(chunk) = stream.next().await {
-        let chunk = match chunk {
-            Ok(chunk) => chunk,
-            Err(error) => {
-                drop(file);
-                let _ = tokio::fs::remove_file(&partial_path).await;
-                return Err(error.into());
-            }
-        };
+        let chunk = chunk?;
         file.write_all(&chunk).await?;
         received += chunk.len() as u64;
         let percent = total
@@ -811,16 +627,9 @@ async fn download_track_impl(
     }
     file.flush().await?;
     drop(file);
-    if received < 1024 {
-        let _ = tokio::fs::remove_file(&partial_path).await;
-        return Err(AppError::Site(
-            "the downloaded file was unexpectedly small".into(),
-        ));
+    if received < 1024 || total.is_some_and(|expected| received != expected) {
+        return Err(AppError::Site("the downloaded file was incomplete".into()));
     }
-    if path.exists() {
-        tokio::fs::remove_file(&path).await?;
-    }
-    tokio::fs::rename(&partial_path, &path).await?;
 
     if request.embed_metadata {
         let cover = if request.embed_cover && !request.track.image_url.is_empty() {
@@ -839,8 +648,16 @@ async fn download_track_impl(
         } else {
             None
         };
-        write_metadata(path.clone(), request.track.clone(), cover).await?;
+        write_metadata(staged.to_path_buf(), request.track.clone(), cover).await?;
     }
+    let policy = request.duplicate_policy;
+    let published =
+        tokio::task::spawn_blocking(move || output::publish(staged, initial_path, &policy))
+            .await
+            .map_err(std::io::Error::other)??;
+    let Some(path) = published else {
+        return Ok(skipped_duplicate());
+    };
     let saved_file = tokio::fs::metadata(&path).await?;
     if !saved_file.is_file() || saved_file.len() < 1024 {
         return Err(AppError::Site(
@@ -972,6 +789,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn accepts_only_traktrain_producer_links() {
+        let expected = clean_profile_link("/artist").unwrap();
+        assert_eq!(
+            clean_profile_link("https://traktrain.com/artist/?ref=home").unwrap(),
+            expected
+        );
+        for link in [
+            "https://example.org/artist",
+            "//example.org/artist",
+            "/t/12",
+            "/search",
+            "/artist#beat",
+        ] {
+            assert!(clean_profile_link(link).is_none());
+        }
+    }
+
+    #[test]
     fn ranks_partial_names_without_exact_spelling() {
         assert!(
             similarity_score("real king", "Marrgielaa / 1realkingslime", "1realkingslime") >= 80
@@ -986,24 +821,91 @@ mod tests {
     }
 
     #[test]
-    fn rejects_featured_and_foreign_tracks() {
-        let featured = serde_json::json!({"id": 1, "name": "Ad", "brand": "Other", "producerLink": "/other", "user_id": 2, "src": "x.mp3", "isFeatured": true});
-        let foreign = serde_json::json!({"id": 2, "name": "Ad", "brand": "Other", "producerLink": "/other", "user_id": 2, "src": "x.mp3", "isFeatured": false});
-        assert!(track_from_value(&featured, "artist", None).is_none());
-        assert!(track_from_value(&foreign, "artist", None).is_none());
+    fn reads_and_ranks_public_producer_results() {
+        let payload = serde_json::json!({"data":{"producers":[
+            {"artistName":"Artist Two","shortUrl":"artist2"},
+            {"artistName":"Artist","shortUrl":"artist"},
+            {"artistName":"Duplicate","shortUrl":"ARTIST"},
+            {"artistName":"Foreign","shortUrl":"https://example.org/artist"}
+        ]}});
+        let matches = suggestions("artist", &payload).unwrap();
+        assert_eq!(matches.len(), 2);
+        assert_eq!(matches[0].url, "https://traktrain.com/artist");
+        assert_eq!(matches[0].score, 100);
+        assert!(suggestions("artist", &serde_json::json!({"data":{}})).is_err());
     }
 
     #[test]
-    fn reads_track_payload_from_fixed_player_script() {
-        let html = r#"<script>const fp1 = FixedPlayer({"id":10,"name":"Braces { in title }","producerLink":"/artist","user_id":8,"src":"preview.mp3","free_download":true,"isFeatured":false}, true);</script>"#;
-        let values = data_info_from_html(html);
-        assert_eq!(values.len(), 1);
-        assert_eq!(value_u64(&values[0], "id"), 10);
-        assert_eq!(value_string(&values[0], "producerLink"), "/artist");
-        assert_eq!(
-            values[0].get("free_download").and_then(Value::as_bool),
-            Some(true)
-        );
+    fn binds_catalogue_pages_to_one_producer_and_deduplicates() {
+        let row = serde_json::json!({
+            "producer":{"shortUrl":"artist","artistName":"Artist","userId":7,"avatar":"7/a.jpg"},
+            "track":{"id":1,"userId":7,"trackStatus":"published","name":"Title","link":"7/one.mp3","tags":"ambient, piano","info":{"bpm":120}},
+            "isFeatured":false
+        });
+        let mut profile = ProfileResponse {
+            name: "artist".into(),
+            slug: "artist".into(),
+            url: "https://traktrain.com/artist".into(),
+            avatar_url: String::new(),
+            tracks: vec![],
+            ads_rejected: 0,
+            pages_scanned: 0,
+        };
+        let mut seen = HashSet::new();
+        let mut featured = row.clone();
+        featured["isFeatured"] = Value::Bool(true);
+        let first = serde_json::json!({"data":{"tracks":[featured,row]},"meta":{"hasMore":true}});
+        assert!(append_catalogue_page(&mut profile, &mut seen, &first).unwrap());
+        assert_eq!(profile.tracks.len(), 1);
+        assert_eq!(profile.tracks[0].tags, ["ambient", "piano"]);
+        assert_eq!(profile.tracks[0].bpm, Some(120));
+        let mut foreign = row.clone();
+        foreign["producer"]["userId"] = 8.into();
+        foreign["track"]["userId"] = 8.into();
+        foreign["track"]["id"] = 2.into();
+        let mut other = row.clone();
+        other["track"]["id"] = 3.into();
+        let last =
+            serde_json::json!({"data":{"tracks":[row,foreign,other]},"meta":{"hasMore":false}});
+        assert!(!append_catalogue_page(&mut profile, &mut seen, &last).unwrap());
+        assert_eq!(profile.pages_scanned, 2);
+        assert_eq!(profile.tracks.len(), 2);
+        assert_eq!(profile.ads_rejected, 2);
+        assert!(profile
+            .tracks
+            .iter()
+            .all(|t| t.user_id == 7 && t.verified_profile));
+        assert!(track_from_value(&row, "other", None).is_none());
+    }
+
+    #[tokio::test]
+    async fn normalizes_direct_profile_links_without_a_search() {
+        let client = new_client().unwrap();
+        for input in [
+            "artist",
+            "@artist",
+            "traktrain.com/artist",
+            "https://www.traktrain.com/artist/?ref=home",
+        ] {
+            assert_eq!(profile_slug(&client, input).await.unwrap(), "artist");
+        }
+        for input in [
+            "https://example.org/artist",
+            "https://traktrain.com/t/bad",
+            "/search",
+        ] {
+            assert!(profile_slug(&client, input).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "live Traktrain smoke test"]
+    async fn live_track_link_resolves_producer() {
+        let client = new_client().unwrap();
+        let slug = profile_slug(&client, "https://traktrain.com/t/1700324")
+            .await
+            .unwrap();
+        assert_eq!(slug, "1realkingslime");
     }
 
     #[tokio::test]
@@ -1023,7 +925,22 @@ mod tests {
         let profile = fetch_profile_impl("1realkingslime")
             .await
             .expect("profile should load");
+        eprintln!(
+            "{} tracks on {} pages, {} rejected",
+            profile.tracks.len(),
+            profile.pages_scanned,
+            profile.ads_rejected
+        );
         assert!(!profile.tracks.is_empty());
+        assert_eq!(
+            profile
+                .tracks
+                .iter()
+                .map(|t| t.id)
+                .collect::<HashSet<_>>()
+                .len(),
+            profile.tracks.len()
+        );
         assert!(profile.tracks.iter().all(|track| track
             .artist_slug
             .eq_ignore_ascii_case("1realkingslime")

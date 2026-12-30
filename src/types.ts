@@ -1,4 +1,4 @@
-export type PageName = "discover" | "queue" | "library" | "settings";
+export type PageName = "discover" | "following" | "queue" | "library" | "settings";
 
 export interface ArtistSuggestion {
   name: string;
@@ -20,7 +20,10 @@ export interface Track {
   trackUrl: string;
   price: string;
   verifiedProfile: boolean;
+  createdAt?: string | null;
 }
+
+export type Producer = Pick<Profile, "name" | "slug" | "url" | "avatarUrl">;
 
 export interface Profile {
   name: string;
@@ -55,8 +58,9 @@ export interface HistoryItem {
 }
 
 export interface AppSettings {
-  theme: "ink" | "paper";
-  accent: "pink" | "blue" | "red";
+  theme: "ink" | "paper" | "black";
+  accent: string;
+  compact: boolean;
   motion: boolean;
   downloadDir: string;
   filenameTemplate: string;

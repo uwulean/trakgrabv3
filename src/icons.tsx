@@ -33,3 +33,5 @@ export const LogoMark = ({ size = 30 }: { size?: number }) => (
     <circle cx="34" cy="18" r="1.65" fill="var(--accent)"/>
   </svg>
 );
+
+export const HeartIcon = (props: IconProps) => <Icon {...props}><path d="M20.8 4.8a5.7 5.7 0 0 0-8.1 0l-.7.8-.8-.8a5.7 5.7 0 0 0-8 8.1L12 21l8.8-8.1a5.7 5.7 0 0 0 0-8.1Z"/></Icon>;

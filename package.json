@@ -1,7 +1,7 @@
 {
   "name": "trakgrab",
   "private": true,
-  "version": "3.0.0",
+  "version": "3.1.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -15,6 +15,7 @@
     "@tauri-apps/api": "^2.8.0",
     "@tauri-apps/plugin-dialog": "^2.4.0",
     "@tauri-apps/plugin-opener": "^2.5.0",
+    "idb-keyval": "^6.3.0",
     "react": "^19.1.1",
     "react-dom": "^19.1.1"
   },
